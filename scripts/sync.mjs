@@ -10,6 +10,10 @@
 export const MOD = "pallor-sync";
 export const TYPES = ["Item", "Actor", "JournalEntry", "Scene", "RollTable", "Macro", "Playlist"];
 const SHARED_PREFIX = "forge-vtt-shared-compendiums-";
+/** Journals Familiar writes per world (art galleries etc.) — never shared under Share everything. */
+const WORLD_ONLY_PREFIX = "[Familiar]";
+/** Documents bigger than this are written in pieces: the server rejects one huge update without an error. */
+const CHUNK_BYTES = 150_000;
 
 /** Read one of our flags without getFlag (which requires the module to be active). */
 function flagOf(doc, key) { return doc?.flags?.[MOD]?.[key]; }
@@ -180,12 +184,17 @@ function inPrivateFolder(doc) {
  */
 export function isShared(doc) {
   const flag = doc.flags?.[MOD];
-  if (flag?.excluded) return false;
+  if (flag?.excluded || isWorldOnly(doc)) return false;
   if (flag?.id || flag?.shared || inSharedFolder(doc)) return true;
   if (!game.settings.get(MOD, "shareAll")) return false;
   if (doc.documentName === "Actor" && doc.type === "character" && !game.settings.get(MOD, "shareCharacters")) return false;
   if (doc.documentName === "JournalEntry" && (flag?.isLog || isPlayerOwned(doc))) return false;
   return !inPrivateFolder(doc);
+}
+
+/** Familiar's per-world journals: never synced, in either direction. */
+export function isWorldOnly(doc) {
+  return doc.documentName === "JournalEntry" && doc.name.startsWith(WORLD_ONLY_PREFIX);
 }
 
 /** A non-GM user has explicit ownership of the document (personal notes, PC journals, skill trees). */
@@ -278,7 +287,10 @@ export async function scan() {
     // Unshared world documents by name: a shared document arriving from the other world is linked to
     // a same-name local copy instead of being pulled in as a duplicate.
     const worldUnsharedByName = new Map();
-    for (const doc of collection) if (!flagOf(doc, "id") && !worldUnsharedByName.has(nameKey(doc))) worldUnsharedByName.set(nameKey(doc), doc);
+    for (const doc of collection) {
+      if (flagOf(doc, "id") || flagOf(doc, "excluded") || isWorldOnly(doc) || worldUnsharedByName.has(nameKey(doc))) continue;
+      worldUnsharedByName.set(nameKey(doc), doc);
+    }
     const worldClaimed = new Set(worldShared.map(d => d.id));
 
     for (const d of packDocs) {
@@ -287,7 +299,26 @@ export async function scan() {
       const linked = !!sid;
       const id = sid ?? d.id;
       const base = { name: d.name, sid: id, packUuid: d.uuid, pack: pack.collection, folderPath: flagOf(d, "folderPath") ?? "" };
-      if (ignored.has(id)) { entries.push(entry(type, "ignored", linked ? "new-from-shared" : "unlinked", base)); continue; }
+      if (ignored.has(id) || (type === "JournalEntry" && d.name.startsWith(WORLD_ONLY_PREFIX))) {
+        entries.push(entry(type, "ignored", linked ? "new-from-shared" : "unlinked", base));
+        continue;
+      }
+      // The sync id already exists here (a copy that lost its flags): link it, never pull a duplicate.
+      // A local copy kept out of sharing on purpose stays out.
+      const own = linked ? collection.get(sid) : null;
+      if (own && !isShared(own)) { entries.push(entry(type, "ignored", "kept-local", base)); continue; }
+      if (own && !worldClaimed.has(own.id)) {
+        worldClaimed.add(own.id);
+        const [hW, hP] = await Promise.all([hashOf(own), hashOf(d)]);
+        const same = hW === hP;
+        const e = entry(type, same ? "link" : "conflict", same ? "link-same" : "link-differs",
+          { ...base, worldUuid: own.uuid, folderPath: folderPathOf(own), link: true, choice: "world" });
+        e.warnings = assetWarnings(own);
+        entries.push(e);
+        continue;
+      }
+      // Pushed from this world but gone here: it was deleted locally, so do not pull it back automatically.
+      if (linked && flagOf(d, "from") === game.world.id) { entries.push(entry(type, "available", "deleted-here", base)); continue; }
       const local = worldUnsharedByName.get(nameKey(d));
       if (local && !worldClaimed.has(local.id)) {
         worldClaimed.add(local.id);
@@ -318,6 +349,94 @@ function exportData(doc) {
   return d;
 }
 
+/** Embedded collections that must never be emptied (a v14 scene needs at least one level). */
+const KEEP_EMBEDDED = new Set(["Level"]);
+
+/**
+ * Take the biggest embedded collections (tokens, walls, items, pages…) out of `data` until the rest
+ * is under CHUNK_BYTES. Returns [[embeddedName, records], …] to create afterwards.
+ */
+function splitEmbedded(type, data) {
+  let total = JSON.stringify(data).length;
+  if (total <= CHUNK_BYTES) return [];
+  const embedded = CONFIG[type].documentClass.metadata.embedded ?? {};
+  const fields = Object.entries(embedded)
+    .filter(([name, field]) => !KEEP_EMBEDDED.has(name) && Array.isArray(data[field]) && data[field].length)
+    .map(([name, field]) => ({ name, field, size: JSON.stringify(data[field]).length }))
+    .sort((a, b) => b.size - a.size);
+  const out = [];
+  for (const { name, field, size } of fields) {
+    if (total <= CHUNK_BYTES) break;
+    out.push([name, data[field]]);
+    data[field] = [];
+    total -= size;
+  }
+  return out;
+}
+
+/**
+ * Operation option that marks a sync write. Create hooks of other modules are skipped for those
+ * writes: a sync copies documents as they are, so Token Mold and the like must not rename tokens,
+ * roll their HP or post chat messages for every token of a copied scene.
+ */
+export const WRITE_OPTION = "pallorSyncWrite";
+
+function isSyncWrite(args) {
+  return args.some(a => a && typeof a === "object" && a[WRITE_OPTION] === true);
+}
+
+/** Install the hook guard on Hooks.call / Hooks.callAll (every client: create hooks run everywhere). */
+export function installHookGuard() {
+  const guard = (wrapped, hook, ...args) => {
+    if (/^(preCreate|create)[A-Z]/.test(hook) && isSyncWrite(args)) return true;
+    return wrapped(hook, ...args);
+  };
+  if (globalThis.libWrapper) {
+    for (const fn of ["call", "callAll"]) libWrapper.register(MOD, `Hooks.${fn}`, guard, "MIXED");
+  } else {
+    for (const fn of ["call", "callAll"]) {
+      const original = Hooks[fn].bind(Hooks);
+      Hooks[fn] = (hook, ...args) => guard(original, hook, ...args);
+    }
+  }
+}
+
+/** Create embedded records in batches of at most CHUNK_BYTES each, keeping ids. */
+async function createEmbeddedChunked(doc, parts) {
+  for (const [name, records] of parts) {
+    let batch = [], size = 0;
+    const flush = async () => {
+      if (!batch.length) return;
+      const made = await doc.createEmbeddedDocuments(name, batch, { keepId: true, [WRITE_OPTION]: true });
+      if ((made?.length ?? 0) !== batch.length) throw new Error(`${doc.name}: only ${made?.length ?? 0} of ${batch.length} ${name} written`);
+      batch = []; size = 0;
+    };
+    for (const r of records) {
+      const s = JSON.stringify(r).length;
+      if (batch.length && size + s > CHUNK_BYTES) await flush();
+      batch.push(r); size += s;
+    }
+    await flush();
+  }
+}
+
+/** Replace a document's content, in pieces when it is large. Throws when the server drops the write. */
+async function replaceDoc(doc, data, type) {
+  const parts = splitEmbedded(type, data);
+  const res = await doc.update(data, { recursive: false, diff: false, [WRITE_OPTION]: true });
+  if (!res) throw new Error(`${doc.name}: the server did not accept the update (document too large or rejected)`);
+  await createEmbeddedChunked(doc, parts);
+}
+
+/** Create a document, in pieces when it is large. */
+async function createDoc(cls, data, options) {
+  const parts = splitEmbedded(cls.documentName, data);
+  const doc = await cls.create(data, { ...options, [WRITE_OPTION]: true });
+  if (!doc) throw new Error(`${data.name}: the server did not accept the new document`);
+  await createEmbeddedChunked(doc, parts);
+  return doc;
+}
+
 async function writeWorldFlags(worldDoc, packDoc, pack) {
   const [worldHash, packHash] = await Promise.all([hashOf(worldDoc), hashOf(packDoc)]);
   await worldDoc.update({ [`flags.${MOD}`]: { id: packDoc.id, worldHash, packHash, pack: pack.collection, folderPath: folderPathOf(worldDoc), syncedAt: Date.now(), shared: true } });
@@ -334,10 +453,10 @@ async function pushOne(e) {
   let packDoc = e.packUuid ? await fromUuid(e.packUuid) : await pack.getDocument(e.sid).catch(() => null);
   if (packDoc) {
     delete data.type;
-    await packDoc.update(data, { recursive: false, diff: false });
+    await replaceDoc(packDoc, data, e.type);
   } else {
     data._id = e.sid;
-    packDoc = await cls.create(data, { pack: pack.collection, keepId: true });
+    packDoc = await createDoc(cls, data, { pack: pack.collection, keepId: true });
   }
   packDoc = await pack.getDocument(packDoc.id);
   await writeWorldFlags(worldDoc, packDoc, pack);
@@ -359,13 +478,13 @@ async function pullOne(e) {
     delete data.type;
     data.folder = worldDoc.folder?.id ?? null;
     data.ownership = foundry.utils.deepClone(worldDoc.ownership);
-    await worldDoc.update(data, { recursive: false, diff: false });
+    await replaceDoc(worldDoc, data, e.type);
   } else {
     data.folder = await ensureFolderPath(e.type, folderPath);
     data.ownership = { default: packDoc.ownership?.default ?? CONST.DOCUMENT_OWNERSHIP_LEVELS.NONE };
     const keepId = !collection.has(e.sid);
     if (keepId) data._id = e.sid;
-    worldDoc = await cls.create(data, { keepId });
+    worldDoc = await createDoc(cls, data, { keepId });
   }
   if (!flagOf(packDoc, "id")) await packDoc.update({ [`flags.${MOD}`]: { id: packDoc.id, folderPath, syncedAt: Date.now(), from: null } });
   await writeWorldFlags(worldDoc, packDoc, pack);

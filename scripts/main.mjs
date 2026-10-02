@@ -1,4 +1,4 @@
-import { MOD, TYPES, scan, apply, autoEntries, syncAll, share, unshare, ignore, packMap, sharedModules, migratePack, isShared, hashOf } from "./sync.mjs";
+import { MOD, TYPES, scan, apply, autoEntries, syncAll, share, unshare, ignore, packMap, sharedModules, migratePack, isShared, hashOf, installHookGuard } from "./sync.mjs";
 import { session, installRecorder } from "./session-log.mjs";
 import { SyncApp, PackConfigApp, SharePickerApp } from "./apps.mjs";
 
@@ -8,6 +8,7 @@ const DIRECTORY_CLASSES = {
 };
 
 Hooks.once("init", () => {
+  installHookGuard();
   const reg = (key, data) => game.settings.register(MOD, key, { scope: "world", ...data });
   reg("packs", { config: false, type: Object, default: {} });
   reg("ignored", { config: false, type: Array, default: [] });

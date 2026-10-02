@@ -3,6 +3,12 @@
 All notable changes to this module. Newest version first.
 Older packaged zips are kept in `backups/` and are never deleted.
 
+## 1.1.1 — 2026-10-03
+- Fix: large documents (a scene with many tokens, a big actor) were never pushed or pulled. The server drops one huge update without an error, so the sync reported 'done' and the document showed as changed forever. Big embedded collections are now written in pieces, and a write the server does not accept is reported as an error.
+- Sync writes are tagged and other modules' create hooks are skipped for them, so copying a scene no longer makes Token Mold rename every token, roll its HP and post a chat message per token.
+- Fix: a world no longer pulls its own pushed documents back as duplicates. A shared copy whose id already exists locally is linked to it, and a copy this world pushed but has since deleted is offered instead of re-created.
+- [Familiar] journals are per-world and never sync in either direction, even when they were linked before; excluded documents are no longer linked to shared copies by name.
+
 ## 1.1.0 — 2026-09-16
 - Share everything by default (new world setting, on): every item, actor, journal, scene, roll table, macro and playlist is synced without marking anything. Automatically kept in their own world: player characters (setting 'Also share player characters', off), journals a player has ownership of (personal notes, PC journals, skill trees), the session log, and anything inside a folder named in 'Private folders' (default Private, Party, Personal).
 - Stop sharing now remembers the document as excluded so Share everything does not pick it up again; Share with the other world clears the exclusion.
