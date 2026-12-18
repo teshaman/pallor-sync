@@ -3,6 +3,12 @@
 All notable changes to this module. Newest version first.
 Older packaged zips are kept in `backups/` and are never deleted.
 
+## 1.2.0 — 2026-12-18
+- Session log no longer loses events and continues long sessions on extra pages
+- Only the active GM auto-starts a session
+- Interrupted large writes are retried instead of offered as a conflict
+- migratePack writes in chunks; context menus use the v14 format
+
 ## 1.1.1 — 2026-10-03
 - Fix: large documents (a scene with many tokens, a big actor) were never pushed or pulled. The server drops one huge update without an error, so the sync reported 'done' and the document showed as changed forever. Big embedded collections are now written in pieces, and a write the server does not accept is reported as an error.
 - Sync writes are tagged and other modules' create hooks are skipped for them, so copying a scene no longer makes Token Mold rename every token, roll its HP and post a chat message per token.

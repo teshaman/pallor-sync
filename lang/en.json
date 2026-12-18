@@ -44,10 +44,17 @@
   "PSYNC.Reason.unlinked": "never linked",
   "PSYNC.Reason.same": "in sync",
   "PSYNC.Reason.touch": "in sync (refresh marker)",
+  "PSYNC.Reason.kept-local": "kept out of sharing here",
+  "PSYNC.Reason.deleted-here": "deleted in this world",
+  "PSYNC.Reason.retry-pull": "copy here was cut off half-way, pulling it again",
+  "PSYNC.Reason.retry-push": "shared copy was cut off half-way, pushing it again",
+  "PSYNC.Reason.partial-shared": "shared copy is incomplete, waiting for the other world",
+  "PSYNC.Reason.partial-both": "both copies are incomplete",
 
   "PSYNC.Warn.LocalAssets": "Uses files from this world's own folder, which the other world cannot see: {paths}. Move them to the shared assets library first.",
   "PSYNC.Problem.NoPack": "No shared compendium is configured for {type} ({n} shared document(s) waiting). Add a {type} pack to the Forge shared compendium, then pick it under Shared packs.",
   "PSYNC.Problem.Locked": "The pack \"{pack}\" is locked. Unlock it in the Compendium sidebar.",
+  "PSYNC.Problem.Partial": "\"{name}\": a large write was cut off and the shared copy is incomplete. Sync from the world that pushed it to finish the write; this world leaves its own copy alone until then.",
 
   "PSYNC.Packs.Title": "Shared packs",
   "PSYNC.Packs.Short": "Packs",

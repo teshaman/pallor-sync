@@ -3,10 +3,15 @@
  *
  * The active GM client records what happens at the table into a JournalEntry
  * "Pallor Session Log": one text page per session. Each page carries
- *   flags["pallor-sync"].session = { id, name, started, ended, world, users, exported }
+ *   flags["pallor-sync"].session = { id, name, started, ended, world, users, exported, part? }
  *   flags["pallor-sync"].events  = [{ t, kind, text, data? }, ...]
  * and its text is a readable rendering of the same events. Events are buffered and
  * flushed every few seconds, on "end session" and on page unload.
+ *
+ * A long session continues on further pages (same session id, part 2, 3, ...) so that no single
+ * page update gets near the size the server drops. Lists and exports join the parts again.
+ * The events stay in both the flag (the export needs kind and data) and the page text (the
+ * readable view); the page size limit keeps that double copy small.
  */
 import { MOD } from "./sync.mjs";
 
@@ -15,6 +20,8 @@ function flagOf(doc, key) { return doc?.flags?.[MOD]?.[key]; }
 
 const LOG_NAME = "Pallor Session Log";
 const FLUSH_MS = 8000;
+/** One page update stays under this many bytes (the server drops updates of about 150 KB without an error). */
+const PAGE_BYTES = 100_000;
 const WATCH = {
   hp: "system.attributes.hp.value",
   temp: "system.attributes.hp.temp",
@@ -25,9 +32,10 @@ const WATCH = {
 };
 
 let buffer = [];
-let dirty = false;
 let timer = null;
 let pageId = null;
+let flushing = Promise.resolve();
+let flushWarned = false;
 const actorCache = new Map();
 const qtyCache = new Map();
 const journalDebounce = new Map();
@@ -77,33 +85,94 @@ function currentPage() {
   return entry?.pages.get(pageId) ?? null;
 }
 
+function partOf(page) { return flagOf(page, "session")?.part ?? 1; }
+
+/** Every page of the session this page belongs to, in order. */
+function sessionPages(page) {
+  const sid = flagOf(page, "session")?.id;
+  const pages = sid ? page.parent?.pages.filter(p => flagOf(p, "session")?.id === sid) : null;
+  return pages?.length ? pages.sort((a, b) => partOf(a) - partOf(b)) : [page];
+}
+
+function sessionEvents(page) {
+  return sessionPages(page).flatMap(p => flagOf(p, "events") ?? []);
+}
+
+function isCurrent(page) {
+  return !!pageId && sessionPages(page).some(p => p.id === pageId);
+}
+
 function renderHtml(session, events) {
   const fmt = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const rows = events.map(e => `<li><code>${fmt(e.t)}</code> <em>${e.kind}</em> — ${foundry.utils.escapeHTML(e.text)}</li>`).join("");
-  const meta = `<p><strong>${foundry.utils.escapeHTML(session.name)}</strong><br>Started ${new Date(session.started).toLocaleString()}${session.ended ? `<br>Ended ${new Date(session.ended).toLocaleString()}` : ""}<br>World: ${session.world} · Players: ${(session.users ?? []).join(", ") || "—"} · Events: ${events.length}</p>`;
+  const part = session.part > 1 ? ` (part ${session.part})` : "";
+  const meta = `<p><strong>${foundry.utils.escapeHTML(session.name)}${part}</strong><br>Started ${new Date(session.started).toLocaleString()}${session.ended ? `<br>Ended ${new Date(session.ended).toLocaleString()}` : ""}<br>World: ${session.world} · Players: ${(session.users ?? []).join(", ") || "—"} · Events: ${events.length}</p>`;
   return `${meta}<ol class="pallor-log">${rows}</ol>`;
 }
 
-async function flush() {
-  if (!dirty) return;
-  const page = currentPage();
-  if (!page) return;
-  const session = flagOf(page, "session") ?? {};
-  const events = [...(flagOf(page, "events") ?? []), ...buffer];
-  const pending = buffer;
-  buffer = [];
-  dirty = false;
-  try {
-    await page.update({ "text.content": renderHtml(session, events), [`flags.${MOD}.events`]: events });
-  } catch (err) {
-    buffer = [...pending, ...buffer];
-    dirty = true;
-    console.error(`${MOD} | session log flush failed`, err);
+function updateFor(session, events) {
+  return { "text.content": renderHtml(session, events), [`flags.${MOD}.events`]: events };
+}
+
+function bytesOf(update) {
+  return new TextEncoder().encode(JSON.stringify(update)).length;
+}
+
+/** Continue the session on a new page. */
+async function nextPage(page) {
+  const session = { ...(flagOf(page, "session") ?? {}), part: partOf(page) + 1 };
+  const [made] = await page.parent.createEmbeddedDocuments("JournalEntryPage", [{
+    name: `${session.name} (${session.part})`, type: "text", text: { content: renderHtml(session, []), format: CONST.JOURNAL_ENTRY_PAGE_FORMATS.HTML },
+    flags: { [MOD]: { session, events: [] } }
+  }]);
+  if (!made) throw new Error("the server did not accept a new session page");
+  pageId = made.id;
+  await game.settings.set(MOD, "currentSession", made.id);
+  return made;
+}
+
+/**
+ * Write the buffered events to the current page. Events leave the buffer only after the page
+ * holds them, so a write the server drops is tried again and nothing is lost.
+ */
+async function writeBuffer() {
+  while (buffer.length) {
+    const page = currentPage();
+    if (!page) return;
+    const stored = flagOf(page, "events") ?? [];
+    const session = flagOf(page, "session") ?? {};
+    // As many buffered events as fit on this page; a full page hands over to a new one.
+    let take = buffer.length;
+    while (take > 1 && bytesOf(updateFor(session, [...stored, ...buffer.slice(0, take)])) > PAGE_BYTES) take = Math.ceil(take / 2);
+    if (stored.length && bytesOf(updateFor(session, [...stored, ...buffer.slice(0, take)])) > PAGE_BYTES) {
+      await nextPage(page);
+      continue;
+    }
+    const events = [...stored, ...buffer.slice(0, take)];
+    await page.update(updateFor(session, events));
+    if ((flagOf(page, "events") ?? []).length < events.length) throw new Error("the server did not accept the update (page too large or rejected)");
+    buffer.splice(0, take);
   }
 }
 
+/** Flushes run one after another: a second one never starts from a page the first is still writing. */
+function flush() {
+  const run = async () => {
+    if (!buffer.length) return;
+    try {
+      await writeBuffer();
+      flushWarned = false;
+    } catch (err) {
+      console.error(`${MOD} | session log flush failed, ${buffer.length} event(s) kept for the next try`, err);
+      if (!flushWarned) { flushWarned = true; ui.notifications?.warn(`Pallor Sync: the session log could not be saved (${err.message}). It will keep trying.`); }
+      schedule();
+    }
+  };
+  flushing = flushing.then(run, run);
+  return flushing;
+}
+
 function schedule() {
-  dirty = true;
   if (timer) return;
   timer = setTimeout(() => { timer = null; flush(); }, FLUSH_MS);
 }
@@ -148,11 +217,19 @@ export async function endSession() {
   if (!page) return null;
   record("session", "Session ended");
   await flush();
-  const session = { ...(flagOf(page, "session") ?? {}), ended: Date.now(), users: [...new Set([...(flagOf(page, "session")?.users ?? []), ...game.users.filter(u => u.active && !u.isGM).map(u => u.name)])] };
-  await page.update({ [`flags.${MOD}.session`]: session, "text.content": renderHtml(session, flagOf(page, "events") ?? []) });
+  const ended = Date.now();
+  const users = [...new Set([...(flagOf(page, "session")?.users ?? []), ...game.users.filter(u => u.active && !u.isGM).map(u => u.name)])];
+  const pages = sessionPages(page);
+  for (const p of pages) {
+    const session = { ...(flagOf(p, "session") ?? {}), ended, users };
+    await p.update({ [`flags.${MOD}.session`]: session, "text.content": renderHtml(session, flagOf(p, "events") ?? []) });
+  }
+  // Events the log could not save stay in the export below; they are dropped with the page id.
+  const data = exportSession(page.id);
   pageId = null;
+  buffer = [];
   await game.settings.set(MOD, "currentSession", "");
-  return exportSession(page.id);
+  return data;
 }
 
 export function note(text) {
@@ -161,8 +238,9 @@ export function note(text) {
 }
 
 function sessionInfo(page) {
-  const s = flagOf(page, "session") ?? {};
-  return { ...s, pageId: page.id, uuid: page.uuid, events: (flagOf(page, "events") ?? []).length + (page.id === pageId ? buffer.length : 0) };
+  const pages = sessionPages(page);
+  const { part, ...s } = flagOf(pages[0], "session") ?? {};
+  return { ...s, pageId: pages[0].id, uuid: pages[0].uuid, pages: pages.length, events: sessionEvents(page).length + (isCurrent(page) ? buffer.length : 0) };
 }
 
 export function currentSession() {
@@ -172,7 +250,13 @@ export function currentSession() {
 
 export function listSessions() {
   const entry = game.journal.find(j => flagOf(j, "isLog"));
-  return entry ? entry.pages.filter(p => flagOf(p, "session")).map(sessionInfo).sort((a, b) => b.started - a.started) : [];
+  if (!entry) return [];
+  const first = new Map();
+  for (const p of entry.pages.filter(p => flagOf(p, "session"))) {
+    const key = flagOf(p, "session").id ?? p.id;
+    if (!first.has(key) || partOf(p) < partOf(first.get(key))) first.set(key, p);
+  }
+  return [...first.values()].map(sessionInfo).sort((a, b) => b.started - a.started);
 }
 
 function findPage(idOrName) {
@@ -186,15 +270,16 @@ function findPage(idOrName) {
 export function exportSession(idOrName) {
   const page = findPage(idOrName);
   if (!page) return null;
-  const session = flagOf(page, "session") ?? {};
-  const events = [...(flagOf(page, "events") ?? []), ...(page.id === pageId ? buffer : [])];
-  return { ...session, pageId: page.id, uuid: page.uuid, events, markdown: toMarkdown(session, events), summary: summarize(events) };
+  const pages = sessionPages(page);
+  const { part, ...session } = flagOf(pages[0], "session") ?? {};
+  const events = [...sessionEvents(page), ...(isCurrent(page) ? buffer : [])];
+  return { ...session, pageId: pages[0].id, uuid: pages[0].uuid, pages: pages.length, events, markdown: toMarkdown(session, events), summary: summarize(events) };
 }
 
 export async function markExported(idOrName, exported = true) {
   const page = findPage(idOrName);
   if (!page) return false;
-  await page.update({ [`flags.${MOD}.session.exported`]: exported });
+  for (const p of sessionPages(page)) await p.update({ [`flags.${MOD}.session.exported`]: exported });
   return true;
 }
 
@@ -239,17 +324,20 @@ function toMarkdown(session, events) {
 export function installRecorder() {
   Hooks.once("ready", async () => {
     if (!game.user.isGM) return;
+    // Only the active GM records, so only that client may start a session (a second GM login must not open a second page).
+    const activeGM = (game.users.activeGM?.id ?? game.user.id) === game.user.id;
     for (const a of game.actors) snapshotActor(a);
     lastScene = canvas?.scene?.id ?? null;
     const saved = game.settings.get(MOD, "currentSession");
     const entry = game.journal.find(j => flagOf(j, "isLog"));
     if (saved && entry?.pages.get(saved)) pageId = saved;
-    else if (game.settings.get(MOD, "logEnabled") && game.settings.get(MOD, "autoStartSession")) await startSession();
+    else if (activeGM && game.settings.get(MOD, "logEnabled") && game.settings.get(MOD, "autoStartSession")) await startSession();
     window.addEventListener("beforeunload", () => { flush(); });
   });
 
   Hooks.on("chatMessage", (log, message) => {
     if (!game.user.isGM || !pageId) return true;
+    if (message.startsWith("!note ") && !enabled()) { ui.notifications.warn("Pallor Sync: note not saved. Only the active GM's browser records, and the recorder must be on."); return false; }
     if (message.startsWith("!note ")) { note(message.slice(6).trim()); ui.notifications.info(game.i18n.localize("PSYNC.Notify.NoteSaved")); return false; }
     return true;
   });

@@ -6,6 +6,8 @@
  *   pack copy:  { id, folderPath, syncedAt, from }
  * `id` is the sync id (the pack document's _id). Change detection is a three-way
  * compare of content hashes: hash(world now) vs worldHash, hash(pack now) vs packHash.
+ * A copy that is being written in pieces carries `partial: true` until the last piece is in;
+ * a copy that still has it was cut off half-way and is written again, never used as a source.
  */
 export const MOD = "pallor-sync";
 export const TYPES = ["Item", "Actor", "JournalEntry", "Scene", "RollTable", "Macro", "Playlist"];
@@ -271,9 +273,28 @@ export async function scan() {
         continue;
       }
       claimed.add(packDoc.id);
+      const ext = { ...base, sid, packUuid: packDoc.uuid };
+      // A copy cut off in the middle of a large write is incomplete: write it again in the same
+      // direction. It must never win a conflict or be pulled into the other world.
+      if (flag.partial && flagOf(packDoc, "partial")) {
+        problems.push(game.i18n.format("PSYNC.Problem.Partial", { name: doc.name }));
+        entries.push(entry(type, "ignored", "partial-both", ext));
+        continue;
+      }
+      if (flag.partial) { entries.push(entry(type, "pull", "retry-pull", ext)); continue; }
+      if (flagOf(packDoc, "partial")) {
+        if (flagOf(packDoc, "from") === game.world.id) {
+          const e = entry(type, "push", "retry-push", ext);
+          e.warnings = assetWarnings(doc);
+          entries.push(e);
+        } else {
+          problems.push(game.i18n.format("PSYNC.Problem.Partial", { name: doc.name }));
+          entries.push(entry(type, "ignored", "partial-shared", ext));
+        }
+        continue;
+      }
       const [hW, hP] = await Promise.all([hashOf(doc), hashOf(packDoc)]);
       const worldChanged = hW !== flag.worldHash, packChanged = hP !== flag.packHash;
-      const ext = { ...base, sid, packUuid: packDoc.uuid };
       let e;
       if (!worldChanged && !packChanged) e = entry(type, "same", "same", ext);
       else if (hW === hP) e = entry(type, "same", "touch", ext);
@@ -299,6 +320,8 @@ export async function scan() {
       const linked = !!sid;
       const id = sid ?? d.id;
       const base = { name: d.name, sid: id, packUuid: d.uuid, pack: pack.collection, folderPath: flagOf(d, "folderPath") ?? "" };
+      // Half-written shared copy (the other world's push was cut off): not a source until it is whole.
+      if (flagOf(d, "partial")) { entries.push(entry(type, "ignored", "partial-shared", base)); continue; }
       if (ignored.has(id) || (type === "JournalEntry" && d.name.startsWith(WORLD_ONLY_PREFIX))) {
         entries.push(entry(type, "ignored", linked ? "new-from-shared" : "unlinked", base));
         continue;
@@ -420,20 +443,35 @@ async function createEmbeddedChunked(doc, parts) {
   }
 }
 
+/** Mark `data` as an unfinished write when it goes out in pieces (see `partial` in the header). */
+function markPartial(data, parts) {
+  if (!parts.length) return;
+  data.flags ??= {};
+  data.flags[MOD] = { ...(data.flags[MOD] ?? {}), partial: true };
+}
+
+async function clearPartial(doc, parts) {
+  if (parts.length) await doc.update({ [`flags.${MOD}.partial`]: false }, { [WRITE_OPTION]: true });
+}
+
 /** Replace a document's content, in pieces when it is large. Throws when the server drops the write. */
 async function replaceDoc(doc, data, type) {
   const parts = splitEmbedded(type, data);
+  markPartial(data, parts);
   const res = await doc.update(data, { recursive: false, diff: false, [WRITE_OPTION]: true });
   if (!res) throw new Error(`${doc.name}: the server did not accept the update (document too large or rejected)`);
   await createEmbeddedChunked(doc, parts);
+  await clearPartial(doc, parts);
 }
 
 /** Create a document, in pieces when it is large. */
 async function createDoc(cls, data, options) {
   const parts = splitEmbedded(cls.documentName, data);
+  markPartial(data, parts);
   const doc = await cls.create(data, { ...options, [WRITE_OPTION]: true });
   if (!doc) throw new Error(`${data.name}: the server did not accept the new document`);
   await createEmbeddedChunked(doc, parts);
+  await clearPartial(doc, parts);
   return doc;
 }
 
@@ -558,25 +596,43 @@ export async function migratePack(fromId, toId, { deleteSource = false } = {}) {
   const existing = new Set(to.index.map(i => i._id));
   const pathOf = f => { const n = []; for (let x = f; x; x = x.folder) n.unshift(x.name); return n.join("/"); };
   const docs = await from.getDocuments();
-  const batch = [], skipped = [];
+  const created = [], skipped = [], failed = [];
+  // Batches of at most CHUNK_BYTES; a document bigger than that alone is created in pieces.
+  let batch = [], size = 0, wanted = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    const names = batch.map(d => d.name);
+    try { created.push(...(await cls.createDocuments(batch, { pack: to.collection, keepId: true }) ?? [])); }
+    catch (err) { console.error(`${MOD} | migratePack`, names, err); failed.push(...names); }
+    batch = []; size = 0;
+  };
   for (const doc of docs) {
     if (existing.has(doc.id)) { skipped.push(doc.name); continue; }
     const data = stripStats(doc.toObject());
     data.folder = doc.folder ? await ensureFolderPath(to.metadata.type, pathOf(doc.folder), to) : null;
-    batch.push(data);
+    wanted++;
+    const s = JSON.stringify(data).length;
+    if (s > CHUNK_BYTES) {
+      try { created.push(await createDoc(cls, data, { pack: to.collection, keepId: true })); }
+      catch (err) { console.error(`${MOD} | migratePack`, doc.name, err); failed.push(doc.name); }
+      continue;
+    }
+    if (batch.length && size + s > CHUNK_BYTES) await flush();
+    batch.push(data); size += s;
   }
-  const created = batch.length ? await cls.createDocuments(batch, { pack: to.collection, keepId: true }) : [];
+  await flush();
   // Re-point world documents that were linked to the old pack
   const collection = game.collections.get(to.metadata.type);
   const relinked = [];
   for (const doc of collection) {
     if (flagOf(doc, "pack") === from.collection) { await doc.update({ [`flags.${MOD}.pack`]: to.collection }); relinked.push(doc.name); }
   }
-  if (deleteSource && created.length === batch.length) {
+  // The source is emptied only when every document arrived.
+  if (deleteSource && created.length === wanted) {
     const ids = docs.filter(d => !existing.has(d.id)).map(d => d.id);
     if (ids.length) await cls.deleteDocuments(ids, { pack: from.collection });
   }
-  return { created: created.map(d => d.name), skipped, relinked, source: from.collection, target: to.collection };
+  return { created: created.map(d => d.name), skipped, failed, relinked, source: from.collection, target: to.collection };
 }
 
 /** Entries that are safe to apply without a GM decision. */

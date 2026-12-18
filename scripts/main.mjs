@@ -79,18 +79,25 @@ Hooks.on("renderSettings", (app, html) => {
 /* Directory context menus: share / stop sharing a document, share a folder. */
 function element(li) { return li instanceof HTMLElement ? li : li?.[0]; }
 
+/**
+ * One context menu entry in the format of the running core: v14 wants label / visible /
+ * onClick(event, target), v13 name / condition / callback(target).
+ */
+function menuEntry(label, icon, visible, run) {
+  return (game.release?.generation ?? 13) >= 14
+    ? { label, icon, visible, onClick: (event, target) => run(target) }
+    : { name: label, icon, condition: visible, callback: run };
+}
+
 function entryOptions(collection) {
   const docOf = li => { const el = element(li); return collection.get(el?.dataset.entryId ?? el?.dataset.documentId); };
   return [
-    {
-      name: "PSYNC.Context.Share", icon: '<i class="fa-solid fa-share-nodes"></i>',
-      condition: li => game.user.isGM && !!docOf(li) && !isShared(docOf(li)),
-      callback: async li => { await share(docOf(li)); ui.notifications.info(game.i18n.format("PSYNC.Notify.Shared", { n: 1 })); SyncApp.instance?.rescan(); }
-    },
-    {
-      name: "PSYNC.Context.Unshare", icon: '<i class="fa-solid fa-link-slash"></i>',
-      condition: li => game.user.isGM && !!docOf(li) && isShared(docOf(li)),
-      callback: async li => {
+    menuEntry("PSYNC.Context.Share", '<i class="fa-solid fa-share-nodes"></i>',
+      li => game.user.isGM && !!docOf(li) && !isShared(docOf(li)),
+      async li => { await share(docOf(li)); ui.notifications.info(game.i18n.format("PSYNC.Notify.Shared", { n: 1 })); SyncApp.instance?.rescan(); }),
+    menuEntry("PSYNC.Context.Unshare", '<i class="fa-solid fa-link-slash"></i>',
+      li => game.user.isGM && !!docOf(li) && isShared(docOf(li)),
+      async li => {
         const doc = docOf(li);
         const deleteShared = doc.getFlag(MOD, "id") ? await foundry.applications.api.DialogV2.confirm({
           window: { title: game.i18n.localize("PSYNC.Context.Unshare") },
@@ -98,28 +105,26 @@ function entryOptions(collection) {
         }) : false;
         await unshare(doc, { deleteShared });
         SyncApp.instance?.rescan();
-      }
-    }
+      })
   ];
 }
 
 function folderOptions() {
   const folderOf = li => { const el = element(li); return game.folders.get(el?.closest?.(".folder")?.dataset.folderId ?? el?.dataset.folderId); };
   const docsIn = folder => [...folder.contents, ...folder.getSubfolders(true).flatMap(f => f.contents)];
-  return [{
-    name: "PSYNC.Context.ShareFolder", icon: '<i class="fa-solid fa-share-nodes"></i>',
-    condition: li => game.user.isGM && !!folderOf(li) && TYPES.includes(folderOf(li).type),
-    callback: async li => {
+  return [menuEntry("PSYNC.Context.ShareFolder", '<i class="fa-solid fa-share-nodes"></i>',
+    li => game.user.isGM && !!folderOf(li) && TYPES.includes(folderOf(li).type),
+    async li => {
       let n = 0;
       for (const doc of docsIn(folderOf(li))) if (await share(doc)) n++;
       ui.notifications.info(game.i18n.format("PSYNC.Notify.Shared", { n }));
       SyncApp.instance?.rescan();
-    }
-  }];
+    })];
 }
 
 function addOptions(options, extra) {
-  if (!Array.isArray(options) || options.some(o => o.name === extra[0].name)) return;
+  const key = o => o.label ?? o.name;
+  if (!Array.isArray(options) || options.some(o => key(o) === key(extra[0]))) return;
   options.push(...extra);
 }
 
